@@ -1,68 +1,70 @@
-use std::str::FromStr;
+use std::{fmt, str::FromStr};
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum AmountParseError {
+    #[error("amount must be a decimal")]
+    InvalidDecimal,
+    #[error("amount has more than four decimal places")]
+    ExcessPrecision,
+    #[error("amount is out of range")]
+    OutOfRange,
+}
 
 pub(crate) type ClientId = u16;
 pub(crate) type TransactionId = u32;
 
-const SCALE: i128 = 10_000;
+const DECIMAL_PLACES: usize = 4;
+const SCALE: u128 = 10u128.pow(DECIMAL_PLACES as u32);
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Amount(i64);
+// Requests fit in i64. Summaries use i128 because they combine many requests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Amount<Units = i64>(Units);
 
-impl Amount {
-    pub(crate) fn from_units(units: i64) -> Self {
+impl<Units> Amount<Units> {
+    pub(crate) fn from_units(units: Units) -> Self {
         Self(units)
     }
 
-    pub(crate) fn units(self) -> i128 {
-        i128::from(self.0)
+    pub(crate) fn units(self) -> Units {
+        self.0
     }
 }
 
 impl FromStr for Amount {
-    type Err = &'static str;
+    type Err = AmountParseError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let (negative, magnitude) = match value.as_bytes().first() {
-            Some(b'-') => (true, &value[1..]),
-            Some(b'+') => (false, &value[1..]),
-            _ => (false, value),
-        };
-        let (whole, fraction) = magnitude.split_once('.').unwrap_or((magnitude, ""));
-        if (whole.is_empty() && fraction.is_empty())
-            || !whole
+        let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+        let digits = whole.strip_prefix(['+', '-']).unwrap_or(whole);
+        if digits.is_empty() && fraction.is_empty()
+            || !digits
                 .bytes()
                 .chain(fraction.bytes())
-                .all(|byte| byte.is_ascii_digit())
+                .all(|b| b.is_ascii_digit())
         {
-            return Err("amount must be a decimal");
+            return Err(AmountParseError::InvalidDecimal);
         }
-        if fraction.len() > 4 {
-            return Err("amount has more than four decimal places");
+        if fraction.len() > DECIMAL_PLACES {
+            return Err(AmountParseError::ExcessPrecision);
         }
 
-        let whole = if whole.is_empty() {
-            0
-        } else {
-            whole.parse::<i64>().map_err(|_| "amount is out of range")?
-        };
-        let fraction_units = fraction
-            .bytes()
-            .zip([1000, 100, 10, 1])
-            .map(|(byte, place)| i128::from(byte - b'0') * place)
-            .sum::<i128>();
-        let units = i128::from(whole) * SCALE + fraction_units;
-        let signed = if negative { -units } else { units };
-        i64::try_from(signed)
+        // Removing the decimal point and padding the fraction gives exact signed units.
+        format!("{whole}{fraction:0<DECIMAL_PLACES$}")
+            .parse::<i64>()
             .map(Self::from_units)
-            .map_err(|_| "amount is out of range")
+            .map_err(|_| AmountParseError::OutOfRange)
     }
 }
 
-pub(crate) fn format_units(units: i128) -> String {
-    let sign = if units < 0 { "-" } else { "" };
-    let magnitude = units.unsigned_abs();
-    let scale = SCALE as u128;
-    format!("{sign}{}.{:04}", magnitude / scale, magnitude % scale)
+impl<Units: Copy + Into<i128>> fmt::Display for Amount<Units> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let units = self.0.into();
+        let sign = if units < 0 { "-" } else { "" };
+        let magnitude = units.unsigned_abs();
+        let whole = magnitude / SCALE;
+        let fraction = magnitude % SCALE;
+        write!(f, "{sign}{whole}.{fraction:0DECIMAL_PLACES$}")
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

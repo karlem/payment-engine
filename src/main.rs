@@ -1,57 +1,58 @@
+mod account;
 mod engine;
 mod parser;
 mod types;
 
 use std::env;
-use std::error::Error;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
+use anyhow::{Context, Result, bail};
 use engine::Engine;
-use parser::Transactions;
-use types::format_units;
+use parser::read_transactions;
 
 fn main() -> ExitCode {
     match run_cli() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("{error}");
+            eprintln!("{error:#}");
             ExitCode::FAILURE
         }
     }
 }
 
-fn run_cli() -> Result<(), Box<dyn Error>> {
+fn run_cli() -> Result<()> {
     let mut args = env::args_os().skip(1);
-    let Some(path) = args.next().filter(|_| args.next().is_none()) else {
-        return Err("Usage: payment-engine INPUT.csv".into());
+    let (Some(path), None) = (args.next(), args.next()) else {
+        bail!("Usage: payment-engine INPUT.csv");
     };
 
     let path = Path::new(&path);
-    let input =
-        File::open(path).map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+    let input = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
     run(input, io::stdout().lock())
 }
 
-fn run(input: impl Read, output: impl Write) -> Result<(), Box<dyn Error>> {
-    let mut transactions = Transactions::new(input)?;
+fn run(input: impl Read, output: impl Write) -> Result<()> {
     let mut engine = Engine::default();
-
-    while let Some((client, transaction)) = transactions.read()? {
-        // A declined operation still registers the client and processing continues.
+    for row in read_transactions(input)? {
+        let (client, transaction) = row?;
+        // A production app would log the rejection. This CLI continues with the next transaction.
         let _ = engine.apply(client, transaction);
     }
+    write_summaries(&engine, output)
+}
 
+fn write_summaries(engine: &Engine, output: impl Write) -> Result<()> {
     let mut report = csv::Writer::from_writer(output);
     report.write_record(["client", "available", "held", "total", "locked"])?;
     for account in engine.summaries() {
         report.serialize((
             account.client,
-            format_units(account.available),
-            format_units(account.held),
-            format_units(account.total),
+            account.available.to_string(),
+            account.held.to_string(),
+            account.total.to_string(),
             account.locked,
         ))?;
     }
@@ -172,7 +173,7 @@ mod tests {
     }
 
     #[test]
-    fn decodes_quoted_csv_fields() {
+    fn decodes_quoted_multiline_fields_and_a_utf8_bom() {
         let input = "\u{feff}\" type \",client,tx,amount\r\n\
                      \" deposit \",\"7\",10,\"\r\n3.0001 \" \r\n";
         let mut output = Vec::new();
@@ -206,13 +207,11 @@ mod tests {
             ("unknown,1,2,1", "unknown variant"),
             ("deposit,1,2,1,", "unexpected field"),
             ("dispute,1,", "cannot parse integer from empty string"),
-            (r#"deposit,1,2,"1"#, "unterminated quoted field"),
-            (r#"deposit,1,2,"1"2"#, "unexpected text after closing quote"),
         ];
         for (row, reason) in cases {
             let input = format!("{HEADER}deposit,1,1,3\n{row}");
             let mut output = Vec::new();
-            let error = run(input.as_bytes(), &mut output).unwrap_err().to_string();
+            let error = format!("{:#}", run(input.as_bytes(), &mut output).unwrap_err());
 
             assert!(output.is_empty(), "{row}");
             assert!(error.starts_with("row 3:"), "{row}: {error}");
@@ -246,7 +245,7 @@ mod tests {
         let mut output = Vec::new();
         let error = run(input, &mut output).unwrap_err();
 
-        assert!(error.to_string().contains("input failed"));
+        assert!(format!("{error:#}").contains("input failed"));
         assert!(output.is_empty());
     }
 

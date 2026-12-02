@@ -1,12 +1,11 @@
-mod account;
-
 use std::collections::HashMap;
 
-use account::Account;
-pub(crate) use account::{AccountSummary, Rejection};
-
+use crate::account::{Account, AccountSummary, Rejection};
 use crate::types::{ClientId, Transaction};
 
+/// Each transaction touches one account. A parallel runner could route clients
+/// to separate workers, preserving file order within each account because a
+/// withdrawal or dispute depends on the transactions that preceded it.
 #[derive(Default)]
 pub(crate) struct Engine {
     accounts: HashMap<ClientId, Account>,
@@ -54,9 +53,9 @@ mod tests {
         let summary = engine.summaries().find(|row| row.client == client).unwrap();
         assert_eq!(
             (
-                summary.available,
-                summary.held,
-                summary.total,
+                summary.available.units(),
+                summary.held.units(),
+                summary.total.units(),
                 summary.locked
             ),
             (
